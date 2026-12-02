@@ -1,0 +1,68 @@
+# docker-compose для развёртывания «ПК ТУТ» на ОБЩЕМ сервере,
+# где порты 80 и 443 уже занимает другой сайт (nginx/apache/docker).
+#
+# Запуск:
+#   cd deploy && docker compose -f docker-compose.shared.yml up -d --build
+#
+# Отличия от основного docker-compose.yml:
+#   - caddy отсутствует (TLS и 80/443 делает хостовой nginx/apache)
+#   - frontend публикуется ТОЛЬКО на 127.0.0.1:8081 — доступен только
+#     локальному reverse-proxy, не торчит в интернет
+#   - имена контейнеров/сети/volumes имеют суффикс `_shared`, чтобы
+#     случайно не столкнуться с запущенной «обычной» сборкой на этом же хосте
+#
+# Если на сервере порты 80/443 свободны — используйте обычный docker-compose.yml
+# со встроенным caddy (см. DEPLOY_SHARED.md, вариант C).
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: pktut_mongo_shared
+    restart: unless-stopped
+    volumes:
+      - mongo_data_shared:/data/db
+    networks:
+      - pktut_shared
+    # Порт наружу НЕ публикуем — Mongo доступна только внутри docker-сети.
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.backend
+    container_name: pktut_backend_shared
+    restart: unless-stopped
+    environment:
+      MONGO_URL: ${MONGO_URL:-mongodb://mongo:27017}
+      DB_NAME: ${DB_NAME:-pktut}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?ADMIN_TOKEN не задан в .env}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      VK_TOKEN: ${VK_TOKEN:-}
+      VK_PEER_ID: ${VK_PEER_ID:-}
+      VK_API_VERSION: ${VK_API_VERSION:-5.199}
+    depends_on:
+      - mongo
+    networks:
+      - pktut_shared
+    # Порт наружу не публикуем — backend доступен только фронт-контейнеру.
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.frontend
+    container_name: pktut_frontend_shared
+    restart: unless-stopped
+    depends_on:
+      - backend
+    networks:
+      - pktut_shared
+    # Публикуем ТОЛЬКО на 127.0.0.1 — внешний мир ходит через хостовой nginx/apache.
+    # На 0.0.0.0 не биндим: не светим лишний порт в интернет и не конфликтуем с чужим сайтом.
+    ports:
+      - "127.0.0.1:8081:80"
+
+volumes:
+  mongo_data_shared:
+
+networks:
+  pktut_shared:
+    driver: bridge
