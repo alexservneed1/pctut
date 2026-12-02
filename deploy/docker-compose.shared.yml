@@ -2,12 +2,21 @@
 # другой проект под реверс-прокси Caddy в docker (пример: prodevicefinal-caddy-1).
 #
 # Схема:
-#   - наш стек (mongo + backend + frontend) поднимается во ВНУТРЕННЕЙ сети `pktut_net`
-#   - frontend ДОПОЛНИТЕЛЬНО присоединяется к внешней сети соседского Caddy,
-#     чтобы Caddy мог достучаться до него по имени контейнера `pktut_frontend`
-#   - дополнительно frontend публикуется на 127.0.0.1:8081 — удобный fallback
+#   - наш стек (mongo + backend + pktut_frontend) поднимается во ВНУТРЕННЕЙ сети `pktut_net`
+#   - pktut_frontend ДОПОЛНИТЕЛЬНО присоединяется к внешней сети соседского Caddy,
+#     чтобы Caddy мог достучаться до него по имени `pktut_frontend`
+#   - дополнительно pktut_frontend публикуется на 127.0.0.1:8081 — удобный fallback
 #     для локальной проверки и для варианта без общей docker-сети
 #   - собственный caddy мы НЕ запускаем: 80/443 уже заняты соседом
+#
+# ВАЖНО (баг-инцидент от 2026-09-14): имя сервиса ДОЛЖНО быть `pktut_frontend`,
+# а не просто `frontend`. docker-compose автоматически добавляет имя сервиса
+# как сетевой алиас контейнера ВО ВСЕХ подключённых сетях, включая внешнюю.
+# Если назвать сервис `frontend`, то в сети соседа появится алиас `frontend`,
+# который конфликтует с таким же алиасом соседского фронта → docker DNS начнёт
+# балансить trafik между нашим и соседским контейнером (50% запросов prodevice.pro
+# улетали в наш pktut_frontend). Уникальное имя сервиса `pktut_frontend` эту
+# проблему исключает полностью.
 #
 # Запуск:
 #   cd deploy && docker compose -f docker-compose.shared.yml up -d --build
@@ -27,6 +36,7 @@ services:
     networks:
       - pktut_net
     # Порт наружу НЕ публикуем — Mongo доступна только внутри pktut_net.
+    # В чужую сеть НЕ подключён, implicit-алиас `mongo` не утекает.
 
   backend:
     build:
@@ -46,8 +56,13 @@ services:
       - mongo
     networks:
       - pktut_net
+    # В чужую сеть НЕ подключён, implicit-алиас `backend` не утекает.
+    # nginx.conf внутри pktut_frontend проксирует /api → backend:8001 по этому
+    # внутреннему DNS-имени — работает в pktut_net.
 
-  frontend:
+  # Имя сервиса обязано отличаться от типичного `frontend` у соседей,
+  # см. комментарий сверху.
+  pktut_frontend:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.frontend
@@ -56,9 +71,9 @@ services:
     depends_on:
       - backend
     networks:
-      # внутренняя сеть: frontend ↔ backend
+      # внутренняя сеть: pktut_frontend ↔ backend
       - pktut_net
-      # внешняя сеть соседского Caddy, чтобы он мог проксировать на pktut_frontend:80
+      # внешняя сеть соседского Caddy — там наш алиас строго `pktut_frontend`.
       - caddy_shared
     # Fallback: если compose упадёт из-за отсутствия внешней сети, этот порт
     # всё равно доступен с хоста для прокси через 172.17.0.1:8081 / host-gateway.
