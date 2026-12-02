@@ -1,28 +1,31 @@
-# Развёртывание «ПК ТУТ» на сервере, где уже работает другой сайт
+# Развёртывание «ПК ТУТ» на сервере, где 80/443 заняты соседним docker-Caddy
 
-Используйте эту инструкцию, если на новом VPS **уже что-то слушает порты 80/443**
-(другой nginx, apache или docker-контейнер соседнего проекта). Мы ставим
-наш стек на внутренний порт `127.0.0.1:8081` и просим хостовой веб-сервер
-проксировать домен `pctut.ru` на этот порт. Чужой сайт не трогаем.
+Эта инструкция — для конкретной ситуации нового VPS клиента:
 
-Если порты 80/443 свободны — переходите к **варианту C** в конце документа.
+- Ubuntu 24.04.5, Docker 29.8.2, Compose v5.6.0 — всё установлено.
+- Порты 80/443 держит контейнер `prodevicefinal-caddy-1` (image `caddy:2`) — он
+  реверс-прокси для соседнего проекта `prodevicefinal`.
+- Хостового nginx/apache нет.
+
+**Схема**: наш стек поднимается без собственного Caddy. Вместо своего TLS-прокси
+мы подключаем наш `pktut_frontend` к docker-сети соседа и просто дописываем
+блок в его `Caddyfile`. Соседний проект остаётся работать как был, его Caddy
+дополнительно обслуживает наш домен `pctut.ru`.
+
+> ⚠️ **Соседний проект не останавливаем и не трогаем.** Единственное
+> изменение у соседа — дописанные 2 блока в Caddyfile + `caddy reload`.
+> Обязательный бэкап Caddyfile — в шаге 4.
 
 ---
 
-## 1. Подготовка
-
-Все команды — под `root` или с `sudo`. Код из GitHub-репозитория уже должен
-быть склонирован в `~/pktut`:
+## ШАГ 1. Клонирование репо и создание .env
 
 ```bash
+ssh root@NEW_SERVER_IP
+
 git clone https://github.com/alexservneed1/pctut ~/pktut
 cd ~/pktut/deploy
-```
 
-Если `env.example` в репо нет (Emergent-фильтр иногда дропает `.env*`) — создайте
-`.env` вручную:
-
-```bash
 cat > .env <<'EOF'
 MONGO_URL=mongodb://mongo:27017
 DB_NAME=pktut
@@ -31,260 +34,278 @@ CORS_ORIGINS=https://pctut.ru,https://www.pctut.ru
 VK_TOKEN=
 VK_PEER_ID=
 VK_API_VERSION=5.199
+# Имя внешней docker-сети соседского Caddy (см. ШАГ 2, по умолчанию подойдёт):
+CADDY_NETWORK=prodevicefinal_default
 EOF
-NEW_TOKEN=$(openssl rand -hex 24) && sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$NEW_TOKEN|" .env
-grep ADMIN_TOKEN .env    # СОХРАНИТЕ токен — он нужен для /admin
+
+NEW_TOKEN=$(openssl rand -hex 24) && \
+  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$NEW_TOKEN|" .env
+
+grep ADMIN_TOKEN .env
+# Сохраните этот токен — он понадобится для входа в /admin!
 ```
 
 ---
 
-## 2. Диагностика: что занимает порты 80 / 443
+## ШАГ 2. Узнать имя docker-сети соседа
 
 ```bash
-# Что слушает TCP :80 и :443
-ss -tlnp 'sport = :80 or sport = :443' | awk 'NR>1 {print}'
-
-# Активные веб-серверы на хосте
-systemctl status nginx    2>/dev/null | head -5
-systemctl status apache2  2>/dev/null | head -5
-systemctl status caddy    2>/dev/null | head -5
-
-# Docker-контейнеры, забравшие 80/443
-docker ps --format 'table {{.Names}}\t{{.Ports}}' | grep -E ':80->|:443->' || echo "никто из docker"
+docker network ls | grep -Ei 'caddy|prodevicefinal'
+# Ожидаем примерно:
+#   abcdef1234  prodevicefinal_default  bridge  local
 ```
 
-По результату выберите вариант:
+- Если имя сети **именно `prodevicefinal_default`** — ничего не делаем, в `.env` оно уже правильное.
+- Если имя другое (например, `prodevice_default` или `caddynet`) — поправьте
+  `CADDY_NETWORK=` в `~/pktut/deploy/.env`.
 
-- **вариант A** — на хосте `nginx` (service active, слушает `:80` / `:443`);
-- **вариант B** — на хосте `apache2` (service active);
-- **вариант C** — ничего не слушает порты 80/443, можно использовать обычный
-  `docker-compose.yml` с caddy (см. раздел «Вариант C»).
+Дополнительная проверка (к какой сети присоединён соседский Caddy):
+
+```bash
+docker inspect prodevicefinal-caddy-1 \
+  --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}'
+```
 
 ---
 
-## 3. Запуск нашего стека на 127.0.0.1:8081
+## ШАГ 3. Запуск нашего стека
 
 ```bash
 cd ~/pktut/deploy
 docker compose -f docker-compose.shared.yml up -d --build
-
-# Проверка
-docker compose -f docker-compose.shared.yml ps
-curl -s http://127.0.0.1:8081/api/health     # ожидаем: {"status":"healthy"}
-curl -sI http://127.0.0.1:8081/ | head -3    # ожидаем: HTTP/1.1 200 OK
 ```
 
-Три контейнера должны быть `Up`:
-- `pktut_mongo_shared`
-- `pktut_backend_shared`
-- `pktut_frontend_shared`
+Первая сборка занимает 3–5 минут. Проверка:
 
-Порт 8081 доступен **только с самого сервера** (bind на 127.0.0.1) — снаружи
-его видно не будет. Для публикации в интернет настраиваем хостовой reverse-proxy.
+```bash
+docker compose -f docker-compose.shared.yml ps
+# Три контейнера должны быть Up:
+#   pktut_mongo
+#   pktut_backend
+#   pktut_frontend
+
+# Прямая проверка через 127.0.0.1 (fallback-доступ)
+curl -s  http://127.0.0.1:8081/api/health      # {"status":"healthy"}
+curl -sI http://127.0.0.1:8081/ | head -3      # HTTP/1.1 200 OK
+```
+
+Если compose упал с ошибкой «network … not found» — значит имя сети в `.env`
+не совпадает с реальным. Исправьте (ШАГ 2) и повторите команду `up -d`.
+
+Проверка, что соседский Caddy видит наш контейнер:
+
+```bash
+docker exec prodevicefinal-caddy-1 wget -qO- http://pktut_frontend/api/health
+# ожидаем {"status":"healthy"}
+```
 
 ---
 
-## Вариант A: на хосте работает nginx
+## ШАГ 4. Найти Caddyfile соседа и сделать бэкап
 
-### A.1. Готовый конфиг виртуального хоста
+```bash
+# Найти mount Caddyfile внутри соседского контейнера
+docker inspect prodevicefinal-caddy-1 \
+  --format '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+# В выводе ищем строку, где Destination = /etc/caddy/Caddyfile
+# Пример: /home/user/prodevicefinal/Caddyfile -> /etc/caddy/Caddyfile
+```
 
-Создайте файл `/etc/nginx/sites-available/pctut.ru`:
+Запишите путь в переменную и сделайте бэкап:
 
-```nginx
-server {
-    listen 80;
-    listen [::]:80;
-    server_name pctut.ru www.pctut.ru;
+```bash
+CADDYFILE=/home/user/prodevicefinal/Caddyfile   # ← подставьте путь из вывода выше
+echo "Caddyfile на хосте: $CADDYFILE"
 
-    # Пустая конфигурация до получения сертификата — certbot сам допишет TLS-блоки.
+# Показать текущее содержимое
+cat "$CADDYFILE"
 
-    client_max_body_size 10m;
+# ОБЯЗАТЕЛЬНЫЙ бэкап (с датой — чтобы можно было откатиться)
+cp "$CADDYFILE" "$CADDYFILE.bak.$(date +%F-%H%M)"
+ls -la "$CADDYFILE"*
+```
 
-    # Проксирование на наш docker-контейнер frontend (nginx внутри контейнера
-    # отдаёт SPA и сам проксирует /api → backend:8001).
-    location / {
-        proxy_pass http://127.0.0.1:8081;
-        proxy_http_version 1.1;
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
-        proxy_send_timeout 60s;
+---
+
+## ШАГ 5. Дописать блок для pctut.ru
+
+```bash
+cat >> "$CADDYFILE" <<'CADDY'
+
+# --- ПК ТУТ (pctut.ru) ---
+www.pctut.ru {
+    redir https://pctut.ru{uri} permanent
+}
+
+pctut.ru {
+    encode zstd gzip
+    reverse_proxy pktut_frontend:80 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}
+# --- /ПК ТУТ ---
+CADDY
+
+# Проверить, что блок дописался
+tail -25 "$CADDYFILE"
+```
+
+---
+
+## ШАГ 6. Применить конфиг без остановки соседа
+
+```bash
+# Предпочтительно: reload (без прерывания работы соседа)
+docker exec prodevicefinal-caddy-1 caddy reload --config /etc/caddy/Caddyfile
+
+# Если reload не отработал — можно сделать перезапуск контейнера
+# (короткий даунтайм 1–2 сек у соседа; сертификаты сохраняются в volume):
+# docker restart prodevicefinal-caddy-1
+
+# Смотрим логи — должна быть выдача сертификата для pctut.ru
+docker logs prodevicefinal-caddy-1 --tail 30 | grep -Ei "obtained|certificate|pctut|error"
+```
+
+Признак успеха: в логах фразы `obtained certificate for pctut.ru` и
+`obtained certificate for www.pctut.ru`. Обычно это занимает 20–60 секунд
+после первого запроса на домен.
+
+Если видите ошибку `could not get certificate` — чаще всего DNS ещё не
+долетел до серверов Let's Encrypt. См. ШАГ 7.
+
+---
+
+## ШАГ 7. Проверка снаружи
+
+**Перед этим** убедитесь, что DNS-записи `pctut.ru` и `www.pctut.ru` уже
+указывают на `NEW_SERVER_IP`:
+
+```bash
+dig +short pctut.ru
+dig +short www.pctut.ru
+# Оба должны вернуть NEW_SERVER_IP
+```
+
+Если нет — обновите A-записи у регистратора домена (TTL 300),
+подождите 5–30 минут и повторите ШАГ 6 (`caddy reload` — не обязательно, Caddy
+сам попробует снова при следующем запросе).
+
+Проверка HTTPS:
+
+```bash
+curl -sI https://pctut.ru/ | head -5          # HTTP/2 200
+curl -sI https://www.pctut.ru/ | head -5      # HTTP/2 301 → https://pctut.ru/
+curl -s  https://pctut.ru/api/health          # {"status":"healthy"}
+```
+
+В браузере открыть `https://pctut.ru` — сайт должен открыться с зелёным замком.
+Админка: `https://pctut.ru/admin` (ADMIN_TOKEN из ШАГ 1).
+
+---
+
+## ШАГ 8. Бэкап Mongo по расписанию
+
+Контейнер нашей БД называется `pktut_mongo` — используем `docker exec`:
+
+```bash
+# Разовый бэкап — положит архив в /root/
+docker exec -i pktut_mongo mongodump --archive --db pktut \
+  | gzip > /root/pktut-backup-$(date +%F).gz
+ls -lh /root/pktut-backup-*.gz
+```
+
+Ежедневный бэкап в 03:30 через crontab:
+
+```bash
+mkdir -p /root/backups
+( crontab -l 2>/dev/null; echo "30 3 * * * docker exec -i pktut_mongo mongodump --archive --db pktut 2>/dev/null | gzip > /root/backups/pktut-\$(date +\%F).gz && find /root/backups -name 'pktut-*.gz' -mtime +14 -delete" ) | crontab -
+crontab -l
+# Последняя строка — наш крон. Старые бэкапы (> 14 дней) чистим автоматически.
+```
+
+Восстановление:
+
+```bash
+gunzip -c /root/backups/pktut-YYYY-MM-DD.gz \
+  | docker exec -i pktut_mongo mongorestore --archive --drop
+```
+
+---
+
+## Fallback: если общая docker-сеть не работает
+
+Если по каким-то причинам `caddy_shared` не завелась (compose падает,
+сосед перепересобрался с другим именем сети и т.п.), есть **план B**: соседский
+Caddy может ходить к нашему frontend через хост-мост по `127.0.0.1:8081` →
+`172.17.0.1:8081` (это IP хоста изнутри docker).
+
+В `Caddyfile` соседа вместо `reverse_proxy pktut_frontend:80` поставьте:
+
+```caddy
+pctut.ru {
+    encode zstd gzip
+    reverse_proxy 172.17.0.1:8081
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
     }
 }
 ```
 
-### A.2. Активация + проверка синтаксиса
-
-```bash
-# Включаем сайт
-sudo ln -s /etc/nginx/sites-available/pctut.ru /etc/nginx/sites-enabled/pctut.ru
-
-# Проверяем конфиг — ошибок быть не должно
-sudo nginx -t
-
-# Применяем без даунтайма
-sudo systemctl reload nginx
-
-# Быстрая проверка (DNS pctut.ru должен уже вести на этот сервер)
-curl -sI http://pctut.ru/ | head -3   # ожидаем 200 (или 301 позже от certbot)
-```
-
-### A.3. SSL через certbot --nginx
-
-Установка certbot (если не стоит):
-
-```bash
-sudo apt update
-sudo apt install -y certbot python3-certbot-nginx
-```
-
-Получение сертификата (certbot сам допишет HTTPS-блоки в наш vhost и настроит
-редирект 80 → 443):
-
-```bash
-sudo certbot --nginx -d pctut.ru -d www.pctut.ru \
-     --agree-tos --redirect -m admin@pctut.ru --non-interactive
-```
-
-Проверка: `https://pctut.ru` — зелёный замок.
-
-Автопродление сертификатов certbot ставит в systemd-timer — отдельно ничего делать не нужно:
-
-```bash
-sudo systemctl list-timers | grep certbot
-```
+Это работает, потому что наш compose публикует `127.0.0.1:8081:80` — порт
+доступен хосту, а в Linux-docker `172.17.0.1` всегда указывает на хост
+изнутри дефолтной bridge-сети. Снаружи порт 8081 закрыт (bind на 127.0.0.1).
 
 ---
 
-## Вариант B: на хосте работает apache2
-
-### B.1. Включаем нужные модули
-
-```bash
-sudo a2enmod proxy proxy_http headers rewrite ssl
-sudo systemctl reload apache2
-```
-
-### B.2. VirtualHost
-
-Создайте `/etc/apache2/sites-available/pctut.ru.conf`:
-
-```apache
-<VirtualHost *:80>
-    ServerName pctut.ru
-    ServerAlias www.pctut.ru
-
-    ProxyPreserveHost On
-    ProxyRequests Off
-
-    # /api и статика — всё на наш контейнер
-    ProxyPass        / http://127.0.0.1:8081/
-    ProxyPassReverse / http://127.0.0.1:8081/
-
-    RequestHeader set X-Forwarded-Proto "http"
-    RequestHeader set X-Forwarded-For "%{REMOTE_ADDR}s"
-
-    LimitRequestBody 10485760
-
-    ErrorLog  ${APACHE_LOG_DIR}/pctut.ru_error.log
-    CustomLog ${APACHE_LOG_DIR}/pctut.ru_access.log combined
-</VirtualHost>
-```
-
-### B.3. Активация + SSL
-
-```bash
-sudo a2ensite pctut.ru.conf
-sudo apache2ctl configtest
-sudo systemctl reload apache2
-
-# Certbot для apache
-sudo apt install -y certbot python3-certbot-apache
-sudo certbot --apache -d pctut.ru -d www.pctut.ru \
-     --agree-tos --redirect -m admin@pctut.ru --non-interactive
-```
-
-Certbot сам создаст `-le-ssl.conf` с HTTPS-блоком и настроит редирект 80 → 443.
-
----
-
-## Вариант C: порты 80/443 свободны
-
-Если `ss -tlnp` показал, что на 80/443 никто не слушает — используйте
-обычный compose со встроенным caddy, как в основном `DEPLOY.md` (раздел 8):
+## Полезные команды
 
 ```bash
 cd ~/pktut/deploy
-# Если наш shared-стек уже был запущен — остановите, чтобы не конфликтовать по БД:
-docker compose -f docker-compose.shared.yml down   # volume mongo_data_shared останется
-# Запускаем обычный стек с caddy:
-docker compose up -d --build
-```
 
-Caddy сам получит Let's Encrypt для pctut.ru и www.pctut.ru.
-
-> **Важно:** mongo из shared-стека (`mongo_data_shared`) и из обычного
-> стека (`mongo_data`) — разные volume. Не переключайтесь туда-сюда без
-> миграции данных — заявки останутся в том volume, где они создавались.
-
----
-
-## 4. Firewall и безопасность
-
-```bash
-# Если ufw активен — убедитесь, что 80/443 открыты:
-sudo ufw status
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
-sudo ufw reload
-```
-
-Порт **8081 наружу выставлять не нужно** — наш compose bind'ит его на
-`127.0.0.1`, снаружи он недоступен. Это слой изоляции: чужой сайт на том же
-сервере тоже не видит наш 8081.
-
----
-
-## 5. Полезные команды
-
-```bash
-# Логи и статус именно нашего shared-стека
-cd ~/pktut/deploy
+# Логи и статус именно нашего стека
 docker compose -f docker-compose.shared.yml logs -f backend
 docker compose -f docker-compose.shared.yml ps
 docker compose -f docker-compose.shared.yml restart backend
 
-# Обновление сайта
-cd ~/pktut
-git pull
-cd deploy
-docker compose -f docker-compose.shared.yml up -d --build
+# Обновление сайта (после очередного Save to GitHub)
+cd ~/pktut && git pull
+cd deploy && docker compose -f docker-compose.shared.yml up -d --build
 
-# Бэкап Mongo
-docker compose -f docker-compose.shared.yml exec -T mongo \
-    mongodump --archive --db pktut \
-  | gzip > ~/pktut-backup-$(date +%F).gz
+# Полная остановка (volume с данными Mongo остаётся)
+docker compose -f docker-compose.shared.yml down
 ```
 
 ---
 
-## 6. Чужой сайт — не трогаем
-
-- Мы **не меняли** конфиг существующего домена на этом сервере.
-- Создали отдельный vhost только для `pctut.ru` / `www.pctut.ru`.
-- При удалении нашего сайта достаточно: `rm /etc/nginx/sites-enabled/pctut.ru`
-  (или `a2dissite pctut.ru.conf` для apache) + `docker compose -f docker-compose.shared.yml down -v`.
-
----
-
-## 7. Troubleshooting
+## Troubleshooting
 
 | Симптом | Что делать |
 |---|---|
-| `nginx -t` → `duplicate server_name "pctut.ru"` | Такой vhost уже был — удалите старый из `/etc/nginx/sites-enabled/`. |
-| `certbot` → `Challenge failed for domain pctut.ru` | DNS ещё не долетел; `dig +short pctut.ru` должен вернуть IP сервера. |
-| `502 Bad Gateway` после reload nginx | Наш стек не запущен: `docker compose -f docker-compose.shared.yml ps`; проверьте `curl http://127.0.0.1:8081/`. |
-| CORS в браузере | В `deploy/.env` строка `CORS_ORIGINS=https://pctut.ru,https://www.pctut.ru` — после правки `docker compose -f docker-compose.shared.yml up -d --force-recreate backend`. |
-| Порт 8081 на хосте уже занят | Поменяйте `127.0.0.1:8081:80` → `127.0.0.1:8082:80` в `docker-compose.shared.yml` и `proxy_pass` в nginx vhost. |
+| `compose up` → `network "prodevicefinal_default" declared as external, but could not be found` | `docker network ls \| grep caddy` — взять настоящее имя, поправить `CADDY_NETWORK` в `.env`. |
+| `pktut_frontend` недоступен из соседского Caddy | Проверить, что оба контейнера в одной сети: `docker network inspect <CADDY_NETWORK> \| grep pktut_frontend`. При необходимости вручную `docker network connect <CADDY_NETWORK> pktut_frontend`. |
+| `caddy reload` вернул ошибку конфига | Откат: `cp "$CADDYFILE.bak.YYYY-MM-DD-HHMM" "$CADDYFILE" && docker exec prodevicefinal-caddy-1 caddy reload --config /etc/caddy/Caddyfile`. |
+| `certbot/caddy` → «challenge failed» | DNS ещё не долетел; `dig +short pctut.ru` должен вернуть NEW_SERVER_IP. Подождать 5–30 минут. |
+| CORS в браузере на домене | В `deploy/.env` должно быть `CORS_ORIGINS=https://pctut.ru,https://www.pctut.ru`; после правки `docker compose -f docker-compose.shared.yml up -d --force-recreate backend`. |
+| Соседский сайт «моргнул» после reload | Reload — graceful, сосед не должен падать. Если всё же проблема — откатите Caddyfile из `.bak`-копии и свяжитесь. |
+
+---
+
+## Удаление нашего сайта (на случай миграции обратно)
+
+```bash
+# 1. Выключаем свой стек
+cd ~/pktut/deploy
+docker compose -f docker-compose.shared.yml down   # данные Mongo сохранятся в volume pktut_mongo_data
+# Для полного удаления с volume: docker compose -f docker-compose.shared.yml down -v
+
+# 2. Удаляем наш блок из Caddyfile соседа и релоадим
+nano "$CADDYFILE"   # удалить блок между комментариями # --- ПК ТУТ ... # --- /ПК ТУТ
+docker exec prodevicefinal-caddy-1 caddy reload --config /etc/caddy/Caddyfile
+```

@@ -1,35 +1,38 @@
-# docker-compose для развёртывания «ПК ТУТ» на ОБЩЕМ сервере,
-# где порты 80 и 443 уже занимает другой сайт (nginx/apache/docker).
+# docker-compose для развёртывания «ПК ТУТ» на сервере, где УЖЕ работает
+# другой проект под реверс-прокси Caddy в docker (пример: prodevicefinal-caddy-1).
+#
+# Схема:
+#   - наш стек (mongo + backend + frontend) поднимается во ВНУТРЕННЕЙ сети `pktut_net`
+#   - frontend ДОПОЛНИТЕЛЬНО присоединяется к внешней сети соседского Caddy,
+#     чтобы Caddy мог достучаться до него по имени контейнера `pktut_frontend`
+#   - дополнительно frontend публикуется на 127.0.0.1:8081 — удобный fallback
+#     для локальной проверки и для варианта без общей docker-сети
+#   - собственный caddy мы НЕ запускаем: 80/443 уже заняты соседом
 #
 # Запуск:
 #   cd deploy && docker compose -f docker-compose.shared.yml up -d --build
 #
-# Отличия от основного docker-compose.yml:
-#   - caddy отсутствует (TLS и 80/443 делает хостовой nginx/apache)
-#   - frontend публикуется ТОЛЬКО на 127.0.0.1:8081 — доступен только
-#     локальному reverse-proxy, не торчит в интернет
-#   - имена контейнеров/сети/volumes имеют суффикс `_shared`, чтобы
-#     случайно не столкнуться с запущенной «обычной» сборкой на этом же хосте
-#
-# Если на сервере порты 80/443 свободны — используйте обычный docker-compose.yml
-# со встроенным caddy (см. DEPLOY_SHARED.md, вариант C).
+# Имя сети соседского Caddy подставьте через .env (CADDY_NETWORK=foo_default).
+# По умолчанию используется prodevicefinal_default. Как узнать имя:
+#   docker network ls | grep -i caddy
+#   docker inspect prodevicefinal-caddy-1 --format '{{json .NetworkSettings.Networks}}' | jq keys
 
 services:
   mongo:
     image: mongo:7
-    container_name: pktut_mongo_shared
+    container_name: pktut_mongo
     restart: unless-stopped
     volumes:
-      - mongo_data_shared:/data/db
+      - pktut_mongo_data:/data/db
     networks:
-      - pktut_shared
-    # Порт наружу НЕ публикуем — Mongo доступна только внутри docker-сети.
+      - pktut_net
+    # Порт наружу НЕ публикуем — Mongo доступна только внутри pktut_net.
 
   backend:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.backend
-    container_name: pktut_backend_shared
+    container_name: pktut_backend
     restart: unless-stopped
     environment:
       MONGO_URL: ${MONGO_URL:-mongodb://mongo:27017}
@@ -42,27 +45,37 @@ services:
     depends_on:
       - mongo
     networks:
-      - pktut_shared
-    # Порт наружу не публикуем — backend доступен только фронт-контейнеру.
+      - pktut_net
 
   frontend:
     build:
       context: ..
       dockerfile: deploy/Dockerfile.frontend
-    container_name: pktut_frontend_shared
+    container_name: pktut_frontend
     restart: unless-stopped
     depends_on:
       - backend
     networks:
-      - pktut_shared
-    # Публикуем ТОЛЬКО на 127.0.0.1 — внешний мир ходит через хостовой nginx/apache.
-    # На 0.0.0.0 не биндим: не светим лишний порт в интернет и не конфликтуем с чужим сайтом.
+      # внутренняя сеть: frontend ↔ backend
+      - pktut_net
+      # внешняя сеть соседского Caddy, чтобы он мог проксировать на pktut_frontend:80
+      - caddy_shared
+    # Fallback: если compose упадёт из-за отсутствия внешней сети, этот порт
+    # всё равно доступен с хоста для прокси через 172.17.0.1:8081 / host-gateway.
     ports:
       - "127.0.0.1:8081:80"
 
 volumes:
-  mongo_data_shared:
+  pktut_mongo_data:
 
 networks:
-  pktut_shared:
+  pktut_net:
     driver: bridge
+
+  # Внешняя сеть — создаётся не нами, а соседским compose. Имя подставляется
+  # из переменной CADDY_NETWORK в deploy/.env.
+  # По умолчанию prodevicefinal_default (сеть, в которой уже живёт сосед).
+  # Если имя сети другое — замените значение переменной в .env.
+  caddy_shared:
+    external: true
+    name: ${CADDY_NETWORK:-prodevicefinal_default}
